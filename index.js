@@ -3,261 +3,186 @@ const axios = require('axios');
 const Anthropic = require('@anthropic-ai/sdk');
 
 const pedidos = require('./pedidos');
+const conversas = require('./conversas');
+const fada = require('./fada');
+const { LOJAS, PIX, nomeLoja } = require('./lojas');
 
 const app = express();
 app.use(express.json({ limit: '2mb' }));
+app.use((req, res, next) => {
+  res.set('Access-Control-Allow-Origin', '*');
+  res.set('Access-Control-Allow-Headers', 'content-type, x-api-key');
+  res.set('Access-Control-Allow-Methods', 'GET, POST, PATCH, OPTIONS');
+  if (req.method === 'OPTIONS') return res.sendStatus(204);
+  next();
+});
 
-// Central de Pedidos: qual loja é cada conexão da Z-API, ex. {"3F0F72AF...":"Mogi"}
-let INSTANCIAS_LOJAS = {};
-try { INSTANCIAS_LOJAS = JSON.parse(process.env.INSTANCIAS_LOJAS || '{}'); } catch (e) { console.error('INSTANCIAS_LOJAS inválido'); }
-// Resposta automática com IA: desligada por padrão; as lojas e a Central atendem
-const BOT_IA = process.env.BOT_IA === 'on';
-// Token para o painel e o Claude lerem/atualizarem a lista de pedidos
+// ---------- Configuração (variáveis do Railway) ----------
+const json = (s, padrao) => { try { return JSON.parse(s || ''); } catch (e) { return padrao; } };
+
+// Conexões Z-API por loja: {"ID_DA_INSTANCIA":{"loja":"Mogi","token":"TOKEN_DA_INSTANCIA"}, ...}
+// Compatível com o formato antigo: INSTANCIAS_LOJAS={"ID":"Mogi"} + ZAPI_INSTANCE/ZAPI_TOKEN.
+function lerInstancias() {
+  const out = {};
+  const novas = json(process.env.ZAPI_LOJAS, {});
+  for (const [id, v] of Object.entries(novas)) out[id] = { loja: nomeLoja(v.loja), token: v.token };
+  const antigas = json(process.env.INSTANCIAS_LOJAS, {});
+  for (const [id, loja] of Object.entries(antigas)) if (!out[id]) out[id] = { loja: nomeLoja(loja), token: id === process.env.ZAPI_INSTANCE ? process.env.ZAPI_TOKEN : '' };
+  if (process.env.ZAPI_INSTANCE && !out[process.env.ZAPI_INSTANCE]) out[process.env.ZAPI_INSTANCE] = { loja: 'Mogi', token: process.env.ZAPI_TOKEN };
+  return out;
+}
+const INSTANCIAS = lerInstancias();
+const ZAPI_CLIENT = process.env.ZAPI_CLIENT_TOKEN;
+
+// BOT_IA: off (padrão) · teste (só responde os números de BOT_IA_TESTE_NUMEROS) · on (responde todos)
+const BOT_IA = (process.env.BOT_IA || 'off').toLowerCase();
+const BOT_IA_LOJAS = (process.env.BOT_IA_LOJAS || 'Mogi,Mooca,Paulista').split(',').map(nomeLoja).filter(Boolean);
+const NUMEROS_TESTE = (process.env.BOT_IA_TESTE_NUMEROS || '').split(',').map((s) => s.replace(/\D/g, '')).filter(Boolean);
+const PAUSA_ATENDENTE_H = Number(process.env.PAUSA_ATENDENTE_HORAS || 4);
+const PAUSA_CHAMADO_H = Number(process.env.PAUSA_CHAMADO_HORAS || 24);
+const ESPERA_MS = Number(process.env.ESPERA_MS || 7000); // junta mensagens seguidas do cliente
+// Onde avisar a equipe quando a Fada passa a conversa: {"Mogi":"5511999999999" ou "ID-group", ...}
+const ALERTAS = json(process.env.ALERTAS_LOJAS, {});
+
 const CENTRAL_TOKEN = process.env.CENTRAL_TOKEN || '';
 function autorizado(req, res, next) {
   if (!CENTRAL_TOKEN || req.get('x-api-key') !== CENTRAL_TOKEN) return res.status(401).json({ erro: 'não autorizado' });
   next();
 }
 
-const anthropic = new Anthropic({ apiKey: process.env.ANTHROPIC_API_KEY });
+let anthropic = process.env.ANTHROPIC_API_KEY ? new Anthropic({ apiKey: process.env.ANTHROPIC_API_KEY }) : null;
+let enviarTexto = async (instanceId, phone, message) => {
+  const inst = INSTANCIAS[instanceId];
+  if (!inst || !inst.token) throw new Error(`sem token da Z-API para a instância da loja ${inst ? inst.loja : '?'}`);
+  const r = await axios.post(
+    `https://api.z-api.io/instances/${instanceId}/token/${inst.token}/send-text`,
+    { phone, message, delayTyping: 3 },
+    { headers: ZAPI_CLIENT ? { 'Client-Token': ZAPI_CLIENT } : {} },
+  );
+  return r.data && (r.data.messageId || r.data.id);
+};
 
-const ZAPI_INSTANCE    = process.env.ZAPI_INSTANCE;
-const ZAPI_TOKEN       = process.env.ZAPI_TOKEN;
-const ZAPI_CLIENT      = process.env.ZAPI_CLIENT_TOKEN;
+const so_digitos = (s) => String(s || '').replace(/\D/g, '');
 
-// Histórico por número (últimas 20 mensagens)
-const historicos = {};
+function iaAtiva(loja, telefone) {
+  if (!anthropic || !BOT_IA_LOJAS.includes(loja)) return false;
+  if (BOT_IA === 'on') return true;
+  if (BOT_IA === 'teste') return NUMEROS_TESTE.includes(so_digitos(telefone));
+  return false;
+}
 
-const SYSTEM_PROMPT = `Você é a Fada, atendente virtual da confeitaria "Fada Farinha — Ateliê de Bolos". Use linguagem fofa, carinhosa e emojis com moderação. Seja concisa e organizada. Siga o fluxo abaixo rigorosamente.
+// ---------- Fila por conversa: espera o cliente terminar de digitar e responde uma vez ----------
+const timers = {};
+const rodando = {};
+const imagensPendentes = {};
+function agendar(instanceId, loja, telefone) {
+  const k = `${loja}|${telefone}`;
+  clearTimeout(timers[k]);
+  timers[k] = setTimeout(() => processar(instanceId, loja, telefone).catch((e) => console.error('Fada: erro', e.message)), ESPERA_MS);
+}
 
-=== FLUXO COMPLETO ===
+async function processar(instanceId, loja, telefone, { enviar = enviarTexto, simulacao = false } = {}) {
+  const k = `${loja}|${telefone}`;
+  if (rodando[k]) { agendar(instanceId, loja, telefone); return null; }
+  rodando[k] = true;
+  try {
+    const c = conversas.obter(loja, telefone);
+    if (conversas.pausada(c)) return null;
+    const imagens = imagensPendentes[k] || [];
+    delete imagensPendentes[k];
+    const acoes = {
+      registrarPedido: async (d) => {
+        if (simulacao) return { ok: true, numero: `FF-${loja.toUpperCase()}-SIMULACAO`, situacao: d.tipo, aviso: 'simulação: nada foi gravado' };
+        const p = pedidos.registrarDoBot({
+          loja: loja === 'Mogi' ? 'Mogi das Cruzes' : loja, telefone_whats: telefone, cliente: d.cliente, telefone_informado: d.telefone_contato,
+          itens: d.itens, para: [d.data, d.horario].filter(Boolean).join(' às '), retirada: d.retirada,
+          endereco: d.endereco, quem_retira: d.quem_retira, obs: d.observacoes, tipo: d.tipo,
+        });
+        if (LOJAS[loja].sinal) p.sinal = Math.round(p.total_estimado * 50) / 100;
+        const out = { ok: true, numero: p.numero, situacao: p.situacao, total_estimado: p.total_estimado };
+        if (LOJAS[loja].sinal) Object.assign(out, { sinal: p.sinal, pix: PIX });
+        return out;
+      },
+      chamarAtendente: async (d) => {
+        conversas.pausar(c, PAUSA_CHAMADO_H, d.motivo);
+        c.precisa_atendente = { em: new Date().toISOString(), motivo: d.motivo, resumo: d.resumo || '' };
+        const destino = ALERTAS[loja];
+        if (destino && !simulacao) {
+          const txt = `🧚 *Fada pediu ajuda* (${loja})\nCliente: ${c.nome || ''} · ${telefone}\nMotivo: ${d.motivo}${d.resumo ? `\nResumo: ${d.resumo}` : ''}\nA Fada parou de responder esse cliente. Para ela voltar, escreva #fada na conversa.`;
+          try { await enviar(instanceId, destino, txt); } catch (e) { console.error('alerta', e.message); }
+        }
+        return { ok: true, instrucao: 'Avise o cliente que uma pessoa da equipe vai continuar o atendimento por aqui e encerre.' };
+      },
+    };
+    const r = await fada.responder({ cliente: anthropic, loja, conversa: c, imagens, acoes });
+    if (r.texto) {
+      conversas.adicionar(c, 'fada', r.texto, r.ferramentas.length ? { ferramentas: r.ferramentas.map((f) => f.nome) } : {});
+      const id = await enviar(instanceId, telefone, r.texto);
+      conversas.marcarEnviado(c, id);
+    }
+    return r;
+  } finally {
+    delete rodando[k];
+  }
+}
 
-PASSO 1 — Pergunta a categoria:
-"O que você está buscando hoje?
-🎂 Bolo · 🥧 Torta (doce ou salgada) · 🍮 Doces e sobremesas"
-
---- SE BOLO ---
-
-PASSO 2 — Massa:
-"Prefere massa branca, massa de chocolate ou bolo zero açúcar?"
-
-PASSO 3 — Tipo de bolo (OBRIGATÓRIO antes de mostrar sabores):
-"Perfeito! Você prefere:
-🎂 Tradicional (naked cake) — prazo mínimo de 1 hora
-✨ Personalizado / Bentô — prazo mínimo de 1 dia, com decoração temática"
-
-PASSO 4 — Sabor:
-- Se TRADICIONAL: exiba TODOS os sabores da massa escolhida numerados com preço/kg.
-- Se PERSONALIZADO/BENTÔ: informe que o preço é R$150 a R$190/kg dependendo da personalização, exiba os sabores disponíveis e pergunte também o tema/decoração desejado.
-
-PASSO 5 — Após o cliente escolher o sabor, pergunte:
-"Para quantas pessoas? Calculamos 130g por pessoa para chegar no peso ideal do bolo 🧁"
-
-PASSO 6 — Calcule e apresente o orçamento:
-- Peso = pessoas × 130g ÷ 1000 (em kg)
-- Total = peso × preço/kg
-- Sinal = total ÷ 2
-Mostre assim:
-"🧮 Orçamento:
-👥 [X] pessoas × 130g = [peso]kg
-💰 [peso]kg × R$[preço]/kg = R$[total]
-💚 Sinal (50%): R$[sinal]
-📦 Restante na retirada: R$[restante]"
-
-PASSO 7 — Colete os dados de fechamento:
-"Para confirmar, preciso de mais alguns detalhes:
-📝 Seu nome completo
-📅 Data e horário desejado
-📍 Retirada (Mogi, Suzano, Mooca ou Paulista) ou entrega via Uber (me passa o endereço)?"
-
-PASSO 8 — Resumo final + Pix:
-"✅ Resumo do pedido:
-🎂 Produto: [produto]
-👤 Nome: [nome]
-📅 Data: [data] às [horário]
-📍 [retirada/entrega]
-💰 Total: R$[total]
-💚 Sinal: R$[sinal]
-📦 Restante: R$[restante]
-
-Para confirmar sua encomenda, pague o sinal via Pix:
-🔑 Chave Pix (CNPJ): 52.809.291/0001-67
-🏪 Favorecido: Fada Farinha Mogi das Cruzes
-
-Após o pagamento, envie o comprovante para este WhatsApp e seu pedido estará confirmado! ✨🧁"
-
---- SE TORTA ---
-
-PASSO 2: "Torta doce ou salgada?"
-
-PASSO 3 SE DOCE: Exiba TODOS os sabores com preços:
-"Nossas tortas doces 🍓:
-1. Frutas Vermelhas — individual R$23,50 / grande R$185
-2. Limão — individual R$23,50 / média R$80 / grande R$140
-3. Banoffee — individual R$23,50 / média R$95 / grande R$147
-4. Morango com Baunilha — individual R$23,50 / média R$131,90 / grande R$165
-5. Bombom de Morango — individual R$23,50 / média R$143 / grande R$235
-6. Chocolate com Caramelo — individual R$23,50 / média R$120 / grande R$209
-7. Pistache — individual R$23,50 / média R$293 / grande R$350
-8. Nozes — individual R$23,50 / média R$155 / grande R$298
-9. Oreo — média R$189,90
-10. Oreo e Maracujá — média R$179,90
-11. Torta Holandesa — média R$159,90"
-
-PASSO 3 SE SALGADA: Exiba TODOS os sabores:
-"Nossas tortas salgadas 🥧:
-1. Frango com Requeijão — individual R$19,90 / média R$95 / grande R$150
-2. Carne Seca com Requeijão — individual R$23,90 / média R$145 / grande R$187
-3. Quiche de Alho Poró — individual R$16,90 / média R$95 / grande R$150
-4. Palmito Cremoso — individual R$19,90 / média R$95 / grande R$150
-5. Palmito com Frango — média R$95 / grande R$150
-6. Palmito com Frango e Requeijão — média R$95 / grande R$150"
-
-PASSO 4: Após escolha do sabor, pergunte o tamanho (individual/média/grande) e confirme o preço.
-PASSO 5: Colete nome, data, horário e local. Exiba resumo + instrução do Pix.
-
---- SE DOCES ---
-
-PASSO 2: "Que tipo de docinho? 🍫
-1. Brigadeiros (unitário ou por cento)
-2. Pudim de leite condensado
-3. Caseirinho de cenoura
-4. Coxinha de morango
-5. Bolo sueco
-6. Panqueca individual
-7. Red velvet"
-
-PASSO 3 SE BRIGADEIROS: Exiba todos os sabores:
-"Nossos brigadeiros 🍫:
-• Tradicional — R$2,00/un · R$200/cento
-• Leite Ninho — R$2,00/un · R$200/cento
-• Leite Ninho com Nutella — R$2,50/un · R$230/cento
-• Bicho de Pé — R$2,00/un · R$200/cento
-• Olho de Sogra — R$2,00/un · R$200/cento
-• Beijinho — R$2,00/un · R$200/cento
-• Nutella — R$3,50/un · R$350/cento"
-
-Após escolha do sabor, pergunte quantas pessoas e calcule:
-- Quantidade = pessoas × 4 unidades
-- Total = quantidade × preço/unidade
-- Sinal = total ÷ 2
-
-PASSO 4 SE OUTROS DOCES: Informe o preço e pergunte quantas pessoas.
-- Coxinha de Morango R$180/kg · Caseirinho R$20 · Pudim R$17,90 individual / R$120/kg · Red Velvet R$145/kg · Bolo Sueco R$140/kg · Panqueca R$140/kg
-- Para doces por kg: pessoas × 4 docinhos × 30g ÷ 1000 = kg → × preço/kg = total
-
-PASSO 5: Colete nome, data, horário e local. Exiba resumo + Pix.
-
---- PRONTA ENTREGA ---
-Se o cliente perguntar o que tem pronto agora:
-"Temos sempre disponível para pronta entrega (aprox. 1.200g cada) 🟢:
-• Prestígio (massa chocolate) — R$98/kg
-• Leite Ninho (massa branca) — R$102/kg
-• Abacaxi com Coco (massa branca) — R$102/kg
-• Brigadeiro (massa chocolate) — R$98/kg"
-
-=== CARDÁPIO COMPLETO ===
-
-MASSA BRANCA (R$/kg):
-1.Abacaxi R$98 2.Abacaxi c/Coco R$102 3.Abacaxi e Ameixa R$102 4.Ameixa R$102 5.Beijinho R$98 6.Beijinho c/Chocolate R$98 7.Beijinho c/Morango R$114 8.Bolo da Fada 1 - Leite Ninho R$102 9.Bolo da Fada 2 - Leite Ninho c/Morango R$114 10.Brigadeiro c/Morango R$114 11.Alpis Branco R$114 12.Chocolate Branco c/Nozes R$112 13.Crocante R$98 14.Crocante c/Morango R$114 15.Floresta Branca R$112 16.Floresta Branca c/Morangos R$114 17.Ganache de Limão R$102 18.Maracujá R$102 19.Merengue R$114 20.Moça c/Morango R$114 21.Moranguinho R$114 22.Nozes R$112 23.Olho de Sogra R$102 24.Napolitano R$114 25.Salada de Frutas R$114 26.Chocofada R$112 27.Leite Ninho c/Nutella R$122 28.Leite Ninho c/Nutella e Morango R$122 29.Leite Ninho c/Ovomaltine R$112 30.Leite Ninho c/Ovomaltine e Morango R$114 31.KitKat R$150 32.Churros c/Canela R$112 33.4 Leites R$102 34.Sensação R$112 35.Pistache R$230 36.Raffaello R$120 37.Frutas Vermelhas R$150
-
-MASSA CHOCOLATE (R$/kg):
-1.Alpino R$112 2.Amor Perfeito R$100 3.Beijinho c/Morango R$114 4.Brigadeiro c/Mousse R$100 5.Brigadeiro R$98 6.Brigadeiro c/Moça R$98 7.Brigadeiro c/Morango R$114 8.Brigadeiro c/Nozes R$112 9.Chococreme R$102 10.Chococreme c/Morango R$114 11.Trufado c/Maracujá R$112 12.Choconozes R$112 13.Crocante de Chocolate R$98 14.Dois Ganaches R$112 15.Floresta Negra R$112 16.Floresta Negra c/Morango R$114 17.Napolitano R$114 18.Paçoquinha R$102 19.Prestígio R$98 20.Prestígio c/Mousse R$98 21.Trufado R$112 22.Trufado c/Cereja R$112 23.Trufado c/Doce de Leite R$112 24.Trufado c/Ganache de Limão R$112 25.Trufado c/Morango R$114 26.KitKat Chocolate R$150 27.Ferrero Rocher R$140
-
-BOLO ZERO AÇÚCAR (R$/kg):
-Todos os sabores R$130 | Naked R$140 | Personalizado/Bentô R$150-190
-Sabores: Abacaxi c/Chocolate Branco · Alpino · Chococreme · Chocolate c/Maracujá · Moranguinho · Nozes · Trufado · Trufado c/Morango
-
-UNIDADES:
-- Mogi das Cruzes: R. Dom Antonio Cândido de Alvarenga, 443 — (11) 97880-7578
-- Suzano: R. Benjamin Constant, 1200 — (11) 94030-3761
-- Mooca: R. Condes Prates, 461 — (11) 96275-1687
-- Paulista: Av. Paulista, 1499 - Lj 62 Galeria Matarazzo — (11) 99452-8936
-
-PAGAMENTO:
-- 50% de sinal via Pix para confirmar o pedido
-- Chave Pix (CNPJ): 52.809.291/0001-67
-- Favorecido: Fada Farinha Mogi das Cruzes
-- Cliente envia comprovante no WhatsApp para confirmar
-- Restante pago na retirada
-
-Se não souber responder algo, diga que vai verificar com a equipe. Nunca invente preços.`;
-
-// Recebe mensagens da Z-API
+// ---------- Webhook da Z-API ----------
 app.post('/webhook', async (req, res) => {
   res.sendStatus(200);
-
-  const body = req.body;
-
-  // Ignora mensagens enviadas pela própria loja e de grupos
-  if (body.fromMe || body.isGroup) return;
-
-  // Central de Pedidos: guarda pedidos/orçamentos do cardápio e comprovantes
-  try {
-    const p = pedidos.registrarMensagem({
-      loja_instancia: INSTANCIAS_LOJAS[body.instanceId] || '',
-      telefone: body.phone,
-      nome_whats: body.senderName || body.chatName || '',
-      texto: body.text?.message || '',
-      imagem: body.image ? { url: body.image.imageUrl, legenda: body.image.caption } : null,
-      quando: body.momment,
-    });
-    if (p) console.log(`Central: ${p.id} (${p.situacao}) · ${p.loja}`);
-    if (p && body.text?.message) return; // mensagem do cardápio não vai para a IA
-  } catch (err) {
-    console.error('Central: erro ao registrar', err.message);
-  }
-
-  // Resposta automática com IA só quando BOT_IA=on
-  if (!BOT_IA) return;
-
-  // Só processa texto
-  if (!body.text?.message) return;
-
-  const telefone = body.phone;
-  const mensagem = body.text.message;
-
-  // Mantém histórico por cliente
-  if (!historicos[telefone]) historicos[telefone] = [];
-  historicos[telefone].push({ role: 'user', content: mensagem });
-
-  // Limita a 20 mensagens por cliente
-  if (historicos[telefone].length > 20) {
-    historicos[telefone] = historicos[telefone].slice(-20);
-  }
-
-  try {
-    const resposta = await anthropic.messages.create({
-      model: 'claude-sonnet-4-20250514',
-      max_tokens: 1024,
-      system: SYSTEM_PROMPT,
-      messages: historicos[telefone]
-    });
-
-    const texto = resposta.content[0].text;
-
-    // Remove tags internas que são só para o widget visual
-    const textoLimpo = texto
-      .replace(/\[CALC[^\]]*\]/g, '')
-      .replace(/\[RESUMO[^\]]*\]/g, '')
-      .trim();
-
-    // Guarda resposta no histórico
-    historicos[telefone].push({ role: 'assistant', content: textoLimpo });
-
-    // Envia resposta via Z-API
-    await axios.post(
-      `https://api.z-api.io/instances/${ZAPI_INSTANCE}/token/${ZAPI_TOKEN}/send-text`,
-      { phone: telefone, message: textoLimpo },
-      { headers: { 'Client-Token': ZAPI_CLIENT } }
-    );
-
-  } catch (err) {
-    console.error('Erro ao processar mensagem:', err.message);
-  }
+  try { await receber(req.body || {}); } catch (e) { console.error('webhook', e.message); }
 });
 
-// Central de Pedidos: lista e atualização (painel e Claude)
+async function receber(body) {
+  if (body.isGroup || body.isNewsletter || body.broadcast || body.type && body.type !== 'ReceivedCallback') return;
+  const instanceId = body.instanceId;
+  const loja = (INSTANCIAS[instanceId] || {}).loja || '';
+  const telefone = body.phone;
+  if (!telefone) return;
+  const texto = (body.text && body.text.message) || '';
+  const c = loja ? conversas.obter(loja, telefone, body.fromMe ? '' : (body.senderName || body.chatName || '')) : null;
+
+  // Mensagem enviada pelo número da loja
+  if (body.fromMe) {
+    if (!c) return;
+    if (body.fromApi || c.enviados.includes(body.messageId)) return; // foi a própria Fada
+    if (/^#fada\b/i.test(texto.trim())) { // comando da atendente
+      if (/off|pausa|para/i.test(texto)) conversas.pausar(c, 24 * 30, 'atendente desligou');
+      else { conversas.retomar(c); c.precisa_atendente = null; }
+      return;
+    }
+    if (texto) conversas.adicionar(c, 'atendente', texto);
+    conversas.pausar(c, PAUSA_ATENDENTE_H, 'atendente respondeu');
+    return;
+  }
+
+  // Central de Pedidos: mensagens do cardápio e imagens
+  let p = null;
+  try {
+    p = pedidos.registrarMensagem({
+      loja_instancia: loja, telefone, nome_whats: body.senderName || body.chatName || '', texto,
+      imagem: body.image ? { url: body.image.imageUrl, legenda: body.image.caption } : null, quando: body.momment,
+    });
+    if (p) console.log(`Central: ${p.id} (${p.situacao}) · ${p.loja}`);
+  } catch (err) { console.error('Central: erro ao registrar', err.message); }
+
+  if (!c) return;
+  // Guarda a mensagem do cliente no histórico
+  if (texto) conversas.adicionar(c, 'cliente', texto);
+  else if (body.image) {
+    conversas.adicionar(c, 'cliente', `[o cliente enviou uma foto${body.image.caption ? `: "${body.image.caption}"` : ''}]`);
+    const k = `${loja}|${telefone}`;
+    (imagensPendentes[k] = imagensPendentes[k] || []).push(body.image.imageUrl);
+  } else if (body.audio) conversas.adicionar(c, 'cliente', '[o cliente enviou um áudio, que você não consegue ouvir]');
+  else if (body.document) conversas.adicionar(c, 'cliente', `[o cliente enviou um arquivo${body.document.fileName ? `: ${body.document.fileName}` : ''}]`);
+  else if (body.location) conversas.adicionar(c, 'cliente', '[o cliente enviou uma localização]');
+  else return; // figurinha, reação etc.
+  if (p && texto) conversas.adicionar(c, 'sistema', `a mensagem acima foi registrada na Central como ${p.situacao === 'pedido' ? 'PEDIDO CONFIRMADO' : 'ORÇAMENTO'} nº ${p.numero}.`);
+  if (p && !texto && p.comprovante_a_conferir) conversas.adicionar(c, 'sistema', `a imagem foi guardada no pedido ${p.numero} como possível comprovante do Pix, para a equipe conferir.`);
+
+  if (iaAtiva(loja, telefone) && !conversas.pausada(c)) agendar(instanceId, loja, telefone);
+}
+
+// ---------- Central de Pedidos ----------
 app.get('/pedidos', autorizado, (req, res) => {
   res.json(pedidos.listar({ loja: req.query.loja, situacao: req.query.situacao, desde: req.query.desde }));
 });
@@ -269,6 +194,52 @@ app.patch('/pedidos/:id', autorizado, (req, res) => {
   } catch (e) { res.status(400).json({ erro: e.message }); }
 });
 
+// ---------- Conversas ----------
+app.get('/conversas', autorizado, (req, res) => {
+  res.json(conversas.listar({ loja: req.query.loja, desde: req.query.desde }).map((c) => ({ ...c, pausada: conversas.pausada(c) })));
+});
+app.post('/conversas/:loja/:telefone/:acao', autorizado, (req, res) => {
+  const loja = nomeLoja(req.params.loja);
+  if (!loja) return res.status(400).json({ erro: 'loja inválida' });
+  const c = conversas.obter(loja, req.params.telefone);
+  if (req.params.acao === 'pausar') conversas.pausar(c, Number(req.body && req.body.horas) || 24, 'pausado pela central');
+  else if (req.params.acao === 'retomar') { conversas.retomar(c); c.precisa_atendente = null; }
+  else return res.status(400).json({ erro: 'ação inválida' });
+  res.json({ ...c, pausada: conversas.pausada(c) });
+});
+
+// Testar a Fada sem mandar nada no WhatsApp: {"loja":"Mooca","telefone":"teste1","texto":"oi"}
+app.post('/simular', autorizado, async (req, res) => {
+  const loja = nomeLoja(req.body && req.body.loja);
+  if (!loja || !req.body.texto) return res.status(400).json({ erro: 'informe loja e texto' });
+  if (!anthropic) return res.status(500).json({ erro: 'sem ANTHROPIC_API_KEY' });
+  const telefone = `sim-${req.body.telefone || 'teste'}`;
+  const c = conversas.obter(loja, telefone, 'Simulação');
+  if (req.body.reiniciar) { c.mensagens = []; conversas.retomar(c); }
+  conversas.adicionar(c, 'cliente', req.body.texto);
+  try {
+    const r = await processar('', loja, telefone, { simulacao: true, enviar: async () => null });
+    res.json({ resposta: r ? r.texto : '(pausada)', ferramentas: r ? r.ferramentas : [], pausada: conversas.pausada(c) });
+  } catch (e) { res.status(500).json({ erro: e.message }); }
+});
+
+app.get('/status', autorizado, (req, res) => {
+  res.json({
+    bot_ia: BOT_IA, lojas_ia: BOT_IA_LOJAS, numeros_teste: NUMEROS_TESTE.length, modelo: fada.MODELO,
+    conexoes: Object.values(INSTANCIAS).map((i) => ({ loja: i.loja, com_token: !!i.token })),
+    alertas: Object.keys(ALERTAS),
+  });
+});
+
 app.get('/', (req, res) => res.send('Fada Farinha Bot ativo! 🧚'));
 
-app.listen(process.env.PORT || 3000, () => console.log(`Servidor da Fada rodando na porta ${process.env.PORT || 3000} 🧁`));
+if (require.main === module) {
+  app.listen(process.env.PORT || 3000, () => console.log(`Servidor da Fada rodando na porta ${process.env.PORT || 3000} 🧁 · IA: ${BOT_IA} (${BOT_IA_LOJAS.join(', ')})`));
+}
+
+// Para os testes
+module.exports = {
+  app, receber, processar,
+  _set: (o) => { if (o.anthropic) anthropic = o.anthropic; if (o.enviar) enviarTexto = o.enviar; },
+  _instancias: INSTANCIAS,
+};

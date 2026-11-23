@@ -114,6 +114,53 @@ function registrarMensagem({ loja_instancia, telefone, nome_whats, texto, imagem
   return null;
 }
 
+// Pedido ou orçamento fechado pela Fada na conversa (sem passar pelo cardápio).
+// Um pedido por cliente/loja enquanto estiver aberto: a Fada atualiza o mesmo registro.
+function registrarDoBot(d) {
+  const lista = carregar();
+  const agora = new Date().toISOString();
+  const lojaUp = (String(d.loja || 'LOJA').split(' ')[0]).toUpperCase().replace(/[^A-Z]/g, '');
+  const aberto = lista.find((x) => x.origem === 'whatsapp_ia' && x.telefone_whats === d.telefone_whats
+    && (x.loja || '') === (d.loja || '') && ['orcamento', 'pedido'].includes(x.situacao));
+  let p = aberto;
+  if (!p) {
+    const dt = new Date();
+    const ymd = `${String(dt.getFullYear()).slice(2)}${String(dt.getMonth() + 1).padStart(2, '0')}${String(dt.getDate()).padStart(2, '0')}`;
+    const nome = String(d.cliente || 'CLIENTE').split(' ')[0].normalize('NFD').replace(/[^A-Za-z]/g, '').toUpperCase() || 'CLIENTE';
+    const sufixo = Math.random().toString(36).slice(2, 5).toUpperCase();
+    p = { id: `FF-${lojaUp}-${ymd}-${nome}-${sufixo}`, criado_em: agora, historico: [], origem: 'whatsapp_ia' };
+    p.numero = p.id;
+    lista.push(p);
+  }
+  const itens = (d.itens || []).map((i) => {
+    const total = i.total != null ? i.total : Math.round((Number(i.quantidade) || 0) * (Number(i.preco_unitario) || 0) * 100) / 100;
+    return { ...i, total };
+  });
+  const total = Math.round(itens.reduce((s, i) => s + (Number(i.total) || 0), 0) * 100) / 100;
+  Object.assign(p, {
+    tipo: d.tipo === 'pedido' ? 'pedido' : 'orcamento',
+    loja: d.loja || '',
+    loja_instancia: d.loja || '',
+    cliente: d.cliente || '',
+    telefone_whats: d.telefone_whats,
+    telefone_informado: d.telefone_informado || '',
+    para: d.para || '',
+    retirada: d.retirada === 'entrega' ? 'entrega' : 'retirada',
+    endereco: d.endereco || '',
+    quem: d.quem_retira || '',
+    itens: itens.map((i) => `${i.descricao} — ${i.quantidade} ${i.unidade || ''} × R$ ${Number(i.preco_unitario || 0).toFixed(2).replace('.', ',')} = R$ ${Number(i.total).toFixed(2).replace('.', ',')}`.replace(/\s+/g, ' ')),
+    itens_detalhe: itens,
+    total_estimado: total,
+    sinal: d.sinal != null ? d.sinal : null,
+    obs: d.obs || '',
+    atualizado_em: agora,
+  });
+  if (!p.situacao || ['orcamento', 'pedido'].includes(p.situacao)) p.situacao = p.tipo;
+  p.historico.push({ em: agora, evento: aberto ? 'atualizado_pela_fada' : 'criado_pela_fada', tipo: p.tipo });
+  salvar(lista);
+  return p;
+}
+
 function listar({ loja, situacao, desde } = {}) {
   return carregar()
     .filter((p) => !loja || (p.loja || '').toLowerCase() === String(loja).toLowerCase())
@@ -136,4 +183,4 @@ function atualizar(id, mudancas) {
   return p;
 }
 
-module.exports = { lerMensagemCardapio, registrarMensagem, listar, atualizar, SITUACOES };
+module.exports = { lerMensagemCardapio, registrarMensagem, registrarDoBot, listar, atualizar, SITUACOES };

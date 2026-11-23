@@ -4,11 +4,14 @@
   "main": "index.js",
   "scripts": {
     "start": "node index.js",
-    "test": "node test/central.test.js"
+    "test": "node test/central.test.js && node test/fada.test.js"
   },
   "dependencies": {
-    "express": "^4.18.2",
+    "@anthropic-ai/sdk": "^1.12.0",
     "axios": "^1.6.0",
-    "@anthropic-ai/sdk": "^0.20.0"
+    "express": "^4.18.2"
+  },
+  "engines": {
+    "node": ">=18"
   }
 }
